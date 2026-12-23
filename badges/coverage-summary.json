@@ -1,12 +1,12 @@
 {
   "backend": {
-    "pct": 92.38,
-    "covered": 17763,
-    "total": 19229
+    "pct": 92.34,
+    "covered": 17942,
+    "total": 19430
   },
   "web": {
     "pct": 86.87,
-    "covered": 27965,
-    "total": 32191
+    "covered": 28060,
+    "total": 32300
   }
 }
