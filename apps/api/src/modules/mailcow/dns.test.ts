@@ -14,9 +14,8 @@ vi.mock("node:dns/promises", () => ({
   },
 }));
 
-const { buildDnsRecords, checkDnsRecords, detectDnsProvider } = await import(
-  "./dns.js"
-);
+const { buildDnsRecords, checkDnsRecords, detectDnsProvider } =
+  await import("./dns.js");
 
 const DKIM = {
   selector: "dkim",
@@ -41,7 +40,10 @@ beforeEach(() => {
 
 describe("detectDnsProvider", () => {
   it("identifies the host from its nameserver suffix", async () => {
-    resolveNs.mockResolvedValue(["kate.ns.cloudflare.com", "rick.NS.cloudflare.com."]);
+    resolveNs.mockResolvedValue([
+      "kate.ns.cloudflare.com",
+      "rick.NS.cloudflare.com.",
+    ]);
 
     await expect(detectDnsProvider("acme.test")).resolves.toEqual({
       provider: "CLOUDFLARE",
@@ -107,7 +109,9 @@ describe("buildDnsRecords", () => {
 
 describe("checkDnsRecords", () => {
   it("matches an MX record regardless of the trailing dot and case", async () => {
-    resolveMx.mockResolvedValue([{ exchange: "Mail.Acme.Test.", priority: 10 }]);
+    resolveMx.mockResolvedValue([
+      { exchange: "Mail.Acme.Test.", priority: 10 },
+    ]);
     resolveTxt.mockResolvedValue([]);
     resolveCname.mockResolvedValue([]);
 

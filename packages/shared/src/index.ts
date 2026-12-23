@@ -632,7 +632,13 @@ export type MailboxOrigin =
    * added by hand, hosted elsewhere, or on a domain this caller may not
    * manage. Mail-server actions do not apply to it.
    */
-  | "EXTERNAL";
+  | "EXTERNAL"
+  /**
+   * A QQueue sending account pointed at this mail server, on a domain it
+   * serves, whose mailbox the server no longer has — deleted outside QQueue.
+   * It can be recreated in place or removed from QQueue.
+   */
+  | "MISSING";
 
 /** One row of the Mailboxes list: the mail server and QQueue views, merged. */
 export interface MailboxSummary {
@@ -710,6 +716,15 @@ export interface MailboxAdoptResult {
   inboxAccountId: string;
   email: string;
   /** Whether the app-password credentials already verified end to end. */
+  verified: boolean;
+}
+
+/** A deleted mailbox brought back under its existing sending account. */
+export interface MailboxRecreateResult {
+  email: string;
+  /** The new mailbox's login password — shown exactly once. */
+  mailboxPassword: string;
+  /** Whether the new app-password credentials already verified end to end. */
   verified: boolean;
 }
 
@@ -1083,7 +1098,8 @@ export const organizationBrandingSchema = z.object({
    * obligations on bulk mail, not styling.
    */
   brandingEnabled: z.boolean(),
-  layoutHtml: z.preprocess(emptyToNull, z.string().nullable().optional())
+  layoutHtml: z
+    .preprocess(emptyToNull, z.string().nullable().optional())
     .superRefine((html, ctx) => {
       const error = html == null ? null : brandingLayoutError(html);
       if (error) ctx.addIssue({ code: z.ZodIssueCode.custom, message: error });

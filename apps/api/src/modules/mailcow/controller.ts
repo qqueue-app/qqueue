@@ -71,6 +71,28 @@ export const mailcowController = {
     res.json({ data: result });
   },
 
+  async recreateMailbox(req: Request, res: Response) {
+    const result = await mailcowService.recreate(
+      {
+        organizationId: req.organizationId!,
+        email: String(req.params.email),
+      },
+      { userId: req.userId!, role: req.orgRole! }
+    );
+    res.json({ data: result });
+  },
+
+  async disconnectMailbox(req: Request, res: Response) {
+    const result = await mailcowService.disconnect(
+      {
+        organizationId: req.organizationId!,
+        email: String(req.params.email),
+      },
+      { userId: req.userId!, role: req.orgRole! }
+    );
+    res.json({ data: result });
+  },
+
   async deleteMailbox(req: Request, res: Response) {
     const result = await mailcowService.remove(
       {

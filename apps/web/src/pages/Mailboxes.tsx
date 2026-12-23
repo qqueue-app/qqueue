@@ -11,9 +11,11 @@ import {
   Plus,
   Power,
   PowerOff,
+  RotateCcw,
   Server,
   ShieldCheck,
   Trash2,
+  Unlink,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -95,6 +97,48 @@ function formatUsage(mailbox: MailboxSummary) {
     : used;
 }
 
+const CONFIRM_COPY: Record<
+  PendingConfirm["kind"],
+  { title: (email: string) => string; description: string; confirm: string }
+> = {
+  delete: {
+    title: (email) => `Delete ${email} from your mail server?`,
+    description:
+      "This permanently deletes the mailbox and all of its mail from your mail server (Mailcow), not just from QQueue, and it can't be undone. Anyone using it in a mail app loses it too. Mail already synced into QQueue and send history are kept. To stop using it in QQueue but keep the mailbox, choose \u201cRemove from QQueue\u201d instead.",
+    confirm: "Delete from mail server",
+  },
+  disconnect: {
+    title: (email) => `Remove ${email} from QQueue?`,
+    description:
+      "QQueue stops sending as this address and syncing its mail. The mailbox stays on your mail server with all of its mail, and anyone using it in a mail app is unaffected. Mail already synced into QQueue and send history are kept, and you can connect it again later.",
+    confirm: "Remove from QQueue",
+  },
+  disable: {
+    title: (email) => `Stop delivery to ${email}?`,
+    description:
+      "Your mail server will refuse new mail for this address. Nothing already in the mailbox is deleted, and you can resume delivery whenever you like.",
+    confirm: "Stop delivery",
+  },
+  reset: {
+    title: (email) => `Reset the password for ${email}?`,
+    description:
+      "Whoever reads this mailbox will be locked out of their mail app until you give them the new password. Sending from QQueue is unaffected — it uses a separate app password of its own.",
+    confirm: "Reset password",
+  },
+  recreate: {
+    title: (email) => `Recreate ${email}?`,
+    description:
+      "This creates the mailbox again on your mail server, empty, with a new password. QQueue reconnects its existing sending account and inbox to it, so who has access and past send history stay as they were. Mail that was in the deleted mailbox doesn't come back; anything already synced into QQueue is still here.",
+    confirm: "Recreate mailbox",
+  },
+  forget: {
+    title: (email) => `Remove ${email} from QQueue?`,
+    description:
+      "The mailbox is already gone from your mail server. This removes its sending account from QQueue. Mail already synced into your inbox is kept, and send history stays intact.",
+    confirm: "Remove from QQueue",
+  },
+};
+
 /** A password shown exactly once, from either creating or resetting a mailbox. */
 interface RevealedPassword {
   kind: "created" | "reset";
@@ -107,7 +151,10 @@ interface RevealedPassword {
 type PendingConfirm =
   | { kind: "reset"; mailbox: MailboxSummary }
   | { kind: "disable"; mailbox: MailboxSummary }
-  | { kind: "delete"; mailbox: MailboxSummary };
+  | { kind: "delete"; mailbox: MailboxSummary }
+  | { kind: "recreate"; mailbox: MailboxSummary }
+  | { kind: "forget"; mailbox: MailboxSummary }
+  | { kind: "disconnect"; mailbox: MailboxSummary };
 
 /**
  * Mailboxes — where an owner or admin creates team mailboxes and decides who
@@ -373,11 +420,38 @@ export function Mailboxes() {
     {
       successMessage: (result) =>
         result.inboxAccountDisabled
-          ? `${result.email} is deleted. Mail already synced into QQueue is kept.`
-          : `${result.email} is deleted.`,
+          ? `${result.email} is deleted from your mail server. Mail already synced into QQueue is kept.`
+          : `${result.email} is deleted from your mail server.`,
       errorMessage: "Couldn't delete that mailbox.",
       invalidates: mailboxAndConnectionKeys,
       onSuccess: () => setConfirming(null),
+    }
+  );
+
+  const disconnectMailbox = useApiMutation(
+    (mailbox: MailboxSummary) =>
+      api.disconnectMailbox(mailbox.email, organizationId as string),
+    {
+      successMessage: (result, mailbox) =>
+        mailbox.origin === "MISSING"
+          ? `${result.email} is removed from QQueue.`
+          : `${result.email} is removed from QQueue. The mailbox is still on your mail server.`,
+      errorMessage: "Couldn't remove that mailbox from QQueue.",
+      invalidates: mailboxAndConnectionKeys,
+      onSuccess: () => setConfirming(null),
+    }
+  );
+
+  const recreateMailbox = useApiMutation(
+    (mailbox: MailboxSummary) =>
+      api.recreateMailbox(mailbox.email, organizationId as string),
+    {
+      errorMessage: "Couldn't recreate that mailbox.",
+      invalidates: mailboxAndConnectionKeys,
+      onSuccess: (result) => {
+        setConfirming(null);
+        setRevealed({ kind: "created", ...result });
+      },
     }
   );
 
@@ -405,6 +479,13 @@ export function Mailboxes() {
                 <Hint label="This mailbox exists on your mail server but QQueue can't send from it yet. Connect it to change that.">
                   <Badge variant="secondary" className="cursor-help">
                     Not connected
+                  </Badge>
+                </Hint>
+              ) : null}
+              {row.original.origin === "MISSING" ? (
+                <Hint label="This mailbox no longer exists on your mail server, so QQueue can't send from it or sync it. Recreate it, or remove it from QQueue.">
+                  <Badge variant="destructive" className="cursor-help">
+                    Deleted on server
                   </Badge>
                 </Hint>
               ) : null}
@@ -534,13 +615,22 @@ export function Mailboxes() {
           // EXTERNAL rows have no mailbox on this mail server to administer —
           // they're hand-added sending accounts, or on a domain this admin
           // wasn't granted. They keep the account-level actions and nothing more.
-          const onServer = mailbox.origin !== "EXTERNAL";
+          const onServer =
+            mailbox.origin === "MANAGED" || mailbox.origin === "SERVER_ONLY";
+          const missing = mailbox.origin === "MISSING";
           const connectionId = mailbox.smtpConnectionId;
 
           return (
             <RowActions
               rowLabel={mailbox.email}
               actions={[
+                {
+                  label: "Recreate mailbox",
+                  icon: RotateCcw,
+                  primary: true,
+                  hidden: !missing,
+                  onSelect: () => setConfirming({ kind: "recreate", mailbox }),
+                },
                 {
                   label: "Connect to QQueue",
                   icon: Link2,
@@ -561,7 +651,8 @@ export function Mailboxes() {
                 {
                   label: "Test connection",
                   icon: ShieldCheck,
-                  hidden: !connectionId,
+                  // Nothing to log in to; it could only fail.
+                  hidden: !connectionId || missing,
                   onSelect: async () => {
                     if (!connectionId) return;
                     const toastId = toast.loading("Testing connection…");
@@ -607,7 +698,20 @@ export function Mailboxes() {
                   },
                 },
                 {
-                  label: "Delete mailbox",
+                  // Keeps the mailbox; only QQueue lets go of it. Not offered
+                  // on EXTERNAL rows — there is no Mailcow mailbox to keep.
+                  label: "Remove from QQueue",
+                  icon: Unlink,
+                  destructive: missing,
+                  hidden: !connectionId || mailbox.origin === "EXTERNAL",
+                  onSelect: () =>
+                    setConfirming({
+                      kind: missing ? "forget" : "disconnect",
+                      mailbox,
+                    }),
+                },
+                {
+                  label: "Delete from mail server",
                   icon: Trash2,
                   destructive: true,
                   hidden: !onServer,
@@ -702,6 +806,11 @@ export function Mailboxes() {
               data={visibleMailboxes}
               columns={mailboxColumns}
               getRowId={(row) => row.smtpConnectionId ?? row.email}
+              getRowClassName={(row) =>
+                row.origin === "MISSING"
+                  ? "[&>td:not(:last-child)]:opacity-50"
+                  : undefined
+              }
               loading={loading}
               searchPlaceholder="Search mailboxes…"
               toolbar={
@@ -756,7 +865,13 @@ export function Mailboxes() {
                     ).filter((grant) => !grant.revoked)
                   : null;
                 return (
-                  <div className="flex items-start gap-3">
+                  <div
+                    className={
+                      mailbox.origin === "MISSING"
+                        ? "flex items-start gap-3 opacity-50"
+                        : "flex items-start gap-3"
+                    }
+                  >
                     <Mail className="mt-1 h-4 w-4 shrink-0 text-muted-foreground" />
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
@@ -766,6 +881,9 @@ export function Mailboxes() {
                         {mailbox.isDefault ? <Badge>Default</Badge> : null}
                         {mailbox.origin === "SERVER_ONLY" ? (
                           <Badge variant="secondary">Not connected</Badge>
+                        ) : null}
+                        {mailbox.origin === "MISSING" ? (
+                          <Badge variant="destructive">Deleted on server</Badge>
                         ) : null}
                         {mailbox.active === false ? (
                           <Badge variant="destructive">Disabled</Badge>
@@ -894,40 +1012,35 @@ export function Mailboxes() {
         open={confirming !== null}
         onOpenChange={(open) => !open && setConfirming(null)}
         title={
-          confirming?.kind === "delete"
-            ? `Delete ${confirming.mailbox.email}?`
-            : confirming?.kind === "disable"
-              ? `Stop delivery to ${confirming.mailbox.email}?`
-              : `Reset the password for ${confirming?.mailbox.email}?`
+          confirming
+            ? CONFIRM_COPY[confirming.kind].title(confirming.mailbox.email)
+            : ""
         }
         description={
-          confirming?.kind === "delete"
-            ? "This permanently deletes the mailbox and everything in it from your mail server. Its QQueue sending account goes too. Mail already synced into your inbox is kept, and send history stays intact."
-            : confirming?.kind === "disable"
-              ? "Your mail server will refuse new mail for this address. Nothing already in the mailbox is deleted, and you can resume delivery whenever you like."
-              : "Whoever reads this mailbox will be locked out of their mail app until you give them the new password. Sending from QQueue is unaffected — it uses a separate app password of its own."
+          confirming ? CONFIRM_COPY[confirming.kind].description : ""
         }
-        confirmLabel={
-          confirming?.kind === "delete"
-            ? "Delete mailbox"
-            : confirming?.kind === "disable"
-              ? "Stop delivery"
-              : "Reset password"
-        }
+        confirmLabel={confirming ? CONFIRM_COPY[confirming.kind].confirm : ""}
         destructive={confirming?.kind === "delete"}
         loading={
           resetPassword.isPending ||
           setMailboxActive.isPending ||
-          deleteMailbox.isPending
+          deleteMailbox.isPending ||
+          disconnectMailbox.isPending ||
+          recreateMailbox.isPending
         }
         onConfirm={() => {
           if (!confirming) return;
-          if (confirming.kind === "delete") {
-            deleteMailbox.mutate(confirming.mailbox);
-          } else if (confirming.kind === "disable") {
-            mutateMailboxActive({ mailbox: confirming.mailbox, active: false });
+          const { kind, mailbox } = confirming;
+          if (kind === "delete") {
+            deleteMailbox.mutate(mailbox);
+          } else if (kind === "forget" || kind === "disconnect") {
+            disconnectMailbox.mutate(mailbox);
+          } else if (kind === "disable") {
+            mutateMailboxActive({ mailbox, active: false });
+          } else if (kind === "recreate") {
+            recreateMailbox.mutate(mailbox);
           } else {
-            resetPassword.mutate(confirming.mailbox);
+            resetPassword.mutate(mailbox);
           }
         }}
       />

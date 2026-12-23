@@ -120,7 +120,7 @@ beforeEach(() => {
     createdAt: new Date("2026-08-06T00:00:00Z"),
     updatedAt: new Date("2026-08-06T00:00:00Z"),
   } as never);
-  prismaMock.inboxAccount.create.mockResolvedValue({ id: "inbox_1" } as never);
+  prismaMock.inboxAccount.upsert.mockResolvedValue({ id: "inbox_1" } as never);
 });
 
 describe("mailcowService.status", () => {
@@ -220,7 +220,7 @@ describe("mailcowService.provision", () => {
 
     // The sync-enabled InboxAccount is mandatory: it gives DSN parsing bounce
     // visibility for this identity.
-    const inboxData = prismaMock.inboxAccount.create.mock.calls[0][0].data;
+    const inboxData = prismaMock.inboxAccount.upsert.mock.calls[0][0].create;
     expect(inboxData).toMatchObject({
       email: "ama@acme.test",
       host: "mail.acme.test",
@@ -263,7 +263,7 @@ describe("mailcowService.provision", () => {
       // Everything was still created and nothing was cleaned up — false is a
       // warning, not a failure.
       expect(prismaMock.sMTPConnection.create).toHaveBeenCalled();
-      expect(prismaMock.inboxAccount.create).toHaveBeenCalled();
+      expect(prismaMock.inboxAccount.upsert).toHaveBeenCalled();
       expect(h.client.deleteMailbox).not.toHaveBeenCalled();
       // It retried before giving up.
       expect(h.verifyConnection).toHaveBeenCalledTimes(3);
@@ -554,6 +554,31 @@ describe("mailcowService.listMailboxes", () => {
     ]);
   });
 
+  it("flags an account whose mailbox was deleted from the mail server as MISSING", async () => {
+    prismaMock.sMTPConnection.findMany.mockResolvedValue([
+      { ...connectionRow, host: "MAIL.acme.test" },
+    ] as never);
+
+    await expect(mailcowService.listMailboxes(ownerActor)).resolves.toEqual([
+      expect.objectContaining({
+        email: "ama@acme.test",
+        origin: "MISSING",
+        smtpConnectionId: "s_1",
+      }),
+    ]);
+  });
+
+  it("does not call a mailbox MISSING on a domain the caller cannot see", async () => {
+    prismaMock.mailDomainGrant.findMany.mockResolvedValue([] as never);
+    prismaMock.sMTPConnection.findMany.mockResolvedValue([
+      connectionRow,
+    ] as never);
+
+    await expect(mailcowService.listMailboxes(adminActor)).resolves.toEqual([
+      expect.objectContaining({ origin: "EXTERNAL" }),
+    ]);
+  });
+
   it("hides server mailboxes on domains an ADMIN was not granted", async () => {
     prismaMock.mailDomainGrant.findMany.mockResolvedValue([] as never);
     h.client.listMailboxes.mockResolvedValue([serverMailbox]);
@@ -729,6 +754,84 @@ describe("per-mailbox actions", () => {
     });
   });
 
+  it("refuses to delete an address the mail server does not have", async () => {
+    h.client.listMailboxes.mockResolvedValue([]);
+    prismaMock.sMTPConnection.findMany.mockResolvedValue([
+      { id: "s_1", host: "mail.acme.test" },
+    ] as never);
+
+    await expect(mailcowService.remove(target, owner)).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    expect(prismaMock.sMTPConnection.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("disconnects a live mailbox from QQueue but leaves it on the server", async () => {
+    prismaMock.sMTPConnection.deleteMany.mockResolvedValue({
+      count: 1,
+    } as never);
+    prismaMock.inboxAccount.updateMany.mockResolvedValue({ count: 1 } as never);
+
+    await expect(mailcowService.disconnect(target, owner)).resolves.toEqual({
+      email: "ama@acme.test",
+      smtpConnectionDeleted: true,
+      inboxAccountDisabled: true,
+    });
+    expect(h.client.deleteMailbox).not.toHaveBeenCalled();
+    expect(prismaMock.inboxAccount.updateMany).toHaveBeenCalledWith({
+      where: { organizationId: "org_1", email: "ama@acme.test" },
+      data: { status: "DISABLED" },
+    });
+  });
+
+  it("blocks an ADMIN disconnecting on an ungranted domain", async () => {
+    prismaMock.mailDomainGrant.findUnique.mockResolvedValue(null);
+
+    await expect(
+      mailcowService.disconnect(target, admin)
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(prismaMock.sMTPConnection.deleteMany).not.toHaveBeenCalled();
+  });
+
+  // Disconnect and delete leave a DISABLED inbox behind; connecting the
+  // address again must bring it back, not 409 on it.
+  it("reconnects an address whose inbox was disabled, reviving that inbox", async () => {
+    prismaMock.inboxAccount.findUnique.mockResolvedValue({
+      id: "inbox_old",
+      status: "DISABLED",
+    } as never);
+    prismaMock.inboxAccount.upsert.mockResolvedValue({
+      id: "inbox_old",
+    } as never);
+
+    const result = await mailcowService.adopt(
+      { ...target, assignToUserId: "user_ama" },
+      owner
+    );
+
+    expect(result.inboxAccountId).toBe("inbox_old");
+    const upsert = prismaMock.inboxAccount.upsert.mock.calls[0][0];
+    expect(upsert.where).toEqual({
+      organizationId_email: { organizationId: "org_1", email: "ama@acme.test" },
+    });
+    expect(upsert.update).toMatchObject({
+      status: "ACTIVE",
+      lastSyncError: null,
+    });
+    // The person may already hold a grant on the revived inbox.
+    expect(prismaMock.inboxAccountGrant.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          inboxAccountId_userId: {
+            inboxAccountId: "inbox_old",
+            userId: "user_ama",
+          },
+        },
+        update: { revoked: false },
+      })
+    );
+  });
+
   it("keeps QQueue's records when the mail server refuses the delete", async () => {
     h.client.deleteMailbox.mockRejectedValue(new Error("mailcow said no"));
 
@@ -737,5 +840,142 @@ describe("per-mailbox actions", () => {
     );
     expect(prismaMock.sMTPConnection.deleteMany).not.toHaveBeenCalled();
     expect(prismaMock.inboxAccount.updateMany).not.toHaveBeenCalled();
+  });
+
+  describe("a mailbox deleted from the mail server", () => {
+    const missingConnection = {
+      id: "s_1",
+      name: "Ama",
+      fromName: "Ama Mensah",
+      host: "mail.acme.test",
+      port: 587,
+      secure: false,
+    };
+
+    beforeEach(() => {
+      h.client.listMailboxes.mockResolvedValue([]);
+      prismaMock.sMTPConnection.findMany.mockResolvedValue([
+        missingConnection,
+      ] as never);
+      prismaMock.sMTPConnection.updateMany.mockResolvedValue({
+        count: 1,
+      } as never);
+      prismaMock.inboxAccount.updateMany.mockResolvedValue({
+        count: 1,
+      } as never);
+    });
+
+    it("disconnects QQueue's side without asking the server to delete it again", async () => {
+      prismaMock.sMTPConnection.deleteMany.mockResolvedValue({
+        count: 1,
+      } as never);
+
+      await expect(mailcowService.disconnect(target, owner)).resolves.toEqual({
+        email: "ama@acme.test",
+        smtpConnectionDeleted: true,
+        inboxAccountDisabled: true,
+      });
+      expect(h.client.deleteMailbox).not.toHaveBeenCalled();
+      expect(prismaMock.sMTPConnection.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: "org_1",
+            fromEmail: { equals: "ama@acme.test", mode: "insensitive" },
+            host: { equals: "mail.acme.test", mode: "insensitive" },
+          },
+        })
+      );
+    });
+
+    it("still 404s on an address neither the server nor QQueue knows", async () => {
+      prismaMock.sMTPConnection.findMany.mockResolvedValue([] as never);
+
+      await expect(
+        mailcowService.disconnect(target, owner)
+      ).rejects.toMatchObject({
+        statusCode: 404,
+      });
+      expect(prismaMock.sMTPConnection.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it("recreates the mailbox and re-keys the existing account and inbox in place", async () => {
+      const result = await mailcowService.recreate(target, owner);
+
+      expect(result).toEqual({
+        email: "ama@acme.test",
+        mailboxPassword: expect.any(String),
+        verified: true,
+      });
+      expect(h.client.createMailbox).toHaveBeenCalledWith({
+        localPart: "ama",
+        domain: "acme.test",
+        name: "Ama Mensah",
+        password: result.mailboxPassword,
+      });
+      const appPassword = h.client.createAppPassword.mock.calls[0][0].password;
+      expect(appPassword).not.toBe(result.mailboxPassword);
+
+      const connectionUpdate =
+        prismaMock.sMTPConnection.updateMany.mock.calls[0][0];
+      expect(connectionUpdate.where).toEqual({ id: { in: ["s_1"] } });
+      expect(
+        decryptSecret(connectionUpdate.data.usernameEncrypted as string)
+      ).toBe("ama@acme.test");
+      expect(
+        decryptSecret(connectionUpdate.data.passwordEncrypted as string)
+      ).toBe(appPassword);
+      expect(prismaMock.inboxAccount.updateMany).toHaveBeenCalledWith({
+        where: { organizationId: "org_1", email: "ama@acme.test" },
+        data: expect.objectContaining({
+          status: "ACTIVE",
+          lastSyncError: null,
+        }),
+      });
+      // New rows would orphan grants, the default flag and send history.
+      expect(prismaMock.sMTPConnection.create).not.toHaveBeenCalled();
+      // Probed on the account's own port/TLS, not the instance defaults.
+      expect(h.verifyConnection).toHaveBeenCalledWith(
+        expect.objectContaining({ port: 587, secure: false }),
+        expect.any(Number)
+      );
+    });
+
+    it("409s when the mailbox is back on the server already", async () => {
+      h.client.listMailboxes.mockResolvedValue([serverMailbox]);
+
+      await expect(
+        mailcowService.recreate(target, owner)
+      ).rejects.toMatchObject({ statusCode: 409 });
+      expect(h.client.createMailbox).not.toHaveBeenCalled();
+    });
+
+    it("404s when QQueue has no account on this server to recreate", async () => {
+      prismaMock.sMTPConnection.findMany.mockResolvedValue([] as never);
+
+      await expect(
+        mailcowService.recreate(target, owner)
+      ).rejects.toMatchObject({ statusCode: 404 });
+      expect(h.client.createMailbox).not.toHaveBeenCalled();
+    });
+
+    it("blocks an ADMIN recreating on an ungranted domain", async () => {
+      prismaMock.mailDomainGrant.findUnique.mockResolvedValue(null);
+
+      await expect(
+        mailcowService.recreate(target, admin)
+      ).rejects.toMatchObject({ statusCode: 403 });
+      expect(h.client.createMailbox).not.toHaveBeenCalled();
+    });
+
+    it("deletes the new mailbox again when re-keying fails", async () => {
+      prismaMock.inboxAccount.updateMany.mockRejectedValue(
+        new Error("db down")
+      );
+
+      await expect(mailcowService.recreate(target, owner)).rejects.toThrow(
+        "db down"
+      );
+      expect(h.client.deleteMailbox).toHaveBeenCalledWith("ama@acme.test");
+    });
   });
 });

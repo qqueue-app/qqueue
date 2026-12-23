@@ -6,6 +6,7 @@ import type {
   MailboxPasswordResetResult,
   MailboxProvisionInput,
   MailboxProvisionResult,
+  MailboxRecreateResult,
   MailboxSummary,
   MailcowStatus,
   MailDomainDnsStatus,
@@ -266,16 +267,7 @@ async function resolveManageableMailbox(
   email: string,
   verb: string
 ) {
-  const domain = domainOf(email);
-  if (!domain) {
-    throw new HttpError(400, "That is not a valid address", "validation_error");
-  }
-  await assertDomainAccess(actor, domain, verb);
-  await assertMailboxNotRevoked(actor.userId, actor.organizationId, email);
-
-  const mailbox = (await client.listMailboxes(domain)).find(
-    (candidate) => candidate.email === email
-  );
+  const mailbox = await findManageableMailbox(client, actor, email, verb);
   if (!mailbox) {
     throw new HttpError(
       404,
@@ -284,6 +276,80 @@ async function resolveManageableMailbox(
     );
   }
   return mailbox;
+}
+
+/** The access checks of `resolveManageableMailbox`, without requiring the mailbox to exist. */
+async function findManageableMailbox(
+  client: MailcowClient,
+  actor: { organizationId: string; userId: string; role: string },
+  email: string,
+  verb: string
+) {
+  const domain = domainOf(email);
+  if (!domain) {
+    throw new HttpError(400, "That is not a valid address", "validation_error");
+  }
+  await assertDomainAccess(actor, domain, verb);
+  await assertMailboxNotRevoked(actor.userId, actor.organizationId, email);
+
+  return (await client.listMailboxes(domain)).find(
+    (candidate) => candidate.email === email
+  );
+}
+
+/**
+ * The org's sending accounts for an address whose mailbox is gone from the
+ * mail server — the MISSING rows. Only accounts pointed at this mail server
+ * count: a hand-added SES account for the same address never had a Mailcow
+ * mailbox, so it must not be recreated over or removed as "missing".
+ */
+async function missingMailboxConnections(
+  organizationId: string,
+  email: string,
+  mailHost: string | null
+) {
+  if (!mailHost) return [];
+  return prisma.sMTPConnection.findMany({
+    where: {
+      organizationId,
+      fromEmail: { equals: email, mode: "insensitive" },
+      host: { equals: mailHost, mode: "insensitive" },
+    },
+    select: {
+      id: true,
+      name: true,
+      fromName: true,
+      host: true,
+      port: true,
+      secure: true,
+    },
+  });
+}
+
+/**
+ * QQueue's half of losing a mailbox. The InboxAccount is disabled rather than
+ * deleted — `InboundMessage` cascades from it, so deleting would destroy every
+ * message already synced. The SMTPConnection goes: `EmailJob.smtpConnectionId`
+ * is SetNull, so send history survives.
+ */
+async function dropFromQqueue(
+  organizationId: string,
+  email: string
+): Promise<MailboxDeleteResult> {
+  const [connections, inboxes] = await Promise.all([
+    prisma.sMTPConnection.deleteMany({
+      where: { organizationId, fromEmail: email },
+    }),
+    prisma.inboxAccount.updateMany({
+      where: { organizationId, email },
+      data: { status: "DISABLED" },
+    }),
+  ]);
+  return {
+    email,
+    smtpConnectionDeleted: connections.count > 0,
+    inboxAccountDisabled: inboxes.count > 0,
+  };
 }
 
 async function probeProvisionedConnection(connection: {
@@ -368,18 +434,21 @@ async function connectMailbox(
       },
       select: smtpConnectionSelect,
     });
-    const inbox = await tx.inboxAccount.create({
-      data: {
-        organizationId,
-        name: input.name ?? email,
-        email,
-        host: mailHost,
-        port: env.MAILCOW_IMAP_PORT,
-        secure: true,
-        usernameEncrypted,
-        passwordEncrypted,
-        status: "ACTIVE",
-      },
+    const inboxData = {
+      name: input.name ?? email,
+      host: mailHost,
+      port: env.MAILCOW_IMAP_PORT,
+      secure: true,
+      usernameEncrypted,
+      passwordEncrypted,
+      status: "ACTIVE" as const,
+    };
+    // A disabled inbox left by an earlier delete or disconnect is brought back
+    // rather than duplicated, so its already-synced mail returns with it.
+    const inbox = await tx.inboxAccount.upsert({
+      where: { organizationId_email: { organizationId, email } },
+      create: { organizationId, email, ...inboxData },
+      update: { ...inboxData, lastSyncError: null },
       select: { id: true },
     });
     if (input.assignToUserId) {
@@ -392,12 +461,20 @@ async function connectMailbox(
           userId: input.assignToUserId,
         },
       });
-      await tx.inboxAccountGrant.create({
-        data: {
+      // Upsert: a reactivated inbox may already hold a grant for this person.
+      await tx.inboxAccountGrant.upsert({
+        where: {
+          inboxAccountId_userId: {
+            inboxAccountId: inbox.id,
+            userId: input.assignToUserId,
+          },
+        },
+        create: {
           organizationId,
           inboxAccountId: inbox.id,
           userId: input.assignToUserId,
         },
+        update: { revoked: false },
       });
     }
     return { connection, inbox };
@@ -424,16 +501,20 @@ async function connectMailbox(
   };
 }
 
-/** Reject an address QQueue already holds credentials for. */
+/**
+ * Reject an address QQueue already holds live credentials for. A DISABLED
+ * inbox is what deleting or disconnecting leaves behind; connecting again
+ * reactivates it.
+ */
 async function assertNotAlreadyConnected(
   organizationId: string,
   email: string
 ): Promise<void> {
   const existingInbox = await prisma.inboxAccount.findUnique({
     where: { organizationId_email: { organizationId, email } },
-    select: { id: true },
+    select: { id: true, status: true },
   });
-  if (existingInbox) {
+  if (existingInbox && existingInbox.status !== "DISABLED") {
     throw new HttpError(
       409,
       `${email} is already connected to this organization`,
@@ -509,22 +590,27 @@ export const mailcowService = {
     });
 
     const client = getMailcowClient();
+    const mailHost = mailcowMailHost()?.toLowerCase() ?? null;
     let serverMailboxes: Awaited<ReturnType<MailcowClient["listMailboxes"]>> =
       [];
+    // Stays empty unless the server answered, so an outage never makes every
+    // account look deleted.
+    let visible = new Set<string>();
     if (client) {
       try {
         const domains = await client.listDomains();
         const active = domains
           .filter((domain) => domain.active)
           .map((domain) => domain.domain_name);
-        const visible = new Set(
+        const visibleNow = new Set(
           (await visibleDomains(actor, active)).map((domain) =>
             domain.toLowerCase()
           )
         );
         serverMailboxes = (await client.listMailboxes()).filter((mailbox) =>
-          visible.has(domainOf(mailbox.email))
+          visibleNow.has(domainOf(mailbox.email))
         );
+        visible = visibleNow;
       } catch {
         // Mail server unreachable or misconfigured: fall through with the
         // sending accounts QQueue already knows, so the page keeps working in
@@ -579,11 +665,17 @@ export const mailcowService = {
       // SES/Postmark account), or it sits on a domain this ADMIN was not
       // granted — they can still send as it, they just cannot administer the
       // mailbox behind it.
+      // Pointed at this mail server, on a domain it serves to us, yet the
+      // server has no such mailbox: it was deleted out from under QQueue.
+      const missing =
+        !server &&
+        visible.has(domainOf(email)) &&
+        connection.host.toLowerCase() === mailHost;
       rows.push({
         email,
         domain: domainOf(email),
         name: connection.fromName || connection.name || email,
-        origin: "EXTERNAL",
+        origin: missing ? "MISSING" : "EXTERNAL",
         active: null,
         quotaBytes: null,
         usedBytes: null,
@@ -822,12 +914,6 @@ export const mailcowService = {
    * a successful delete leaves recoverable bookkeeping, whereas tearing down
    * our records before a delete that then fails would strip access to a
    * mailbox that is still live.
-   *
-   * The InboxAccount is disabled rather than deleted — `InboundMessage`
-   * cascades from it, so deleting would destroy every message already synced
-   * out of a mailbox that no longer exists to re-sync from. The SMTPConnection
-   * does go: it is a sending identity with no mailbox behind it, and
-   * `EmailJob.smtpConnectionId` is SetNull, so send history survives.
    */
   async remove(
     input: { organizationId: string; email: string },
@@ -843,21 +929,141 @@ export const mailcowService = {
     );
 
     await client.deleteMailbox(email);
+    return dropFromQqueue(input.organizationId, email);
+  },
 
-    const [connections, inboxes] = await Promise.all([
-      prisma.sMTPConnection.deleteMany({
-        where: { organizationId: input.organizationId, fromEmail: email },
-      }),
-      prisma.inboxAccount.updateMany({
-        where: { organizationId: input.organizationId, email },
-        data: { status: "DISABLED" },
-      }),
-    ]);
-
-    return {
+  /**
+   * Stop using a mailbox in QQueue without touching the mail server: the
+   * mailbox and its mail stay put, and it can be connected again later. Also
+   * how a MISSING row (already deleted on the server) is cleaned up.
+   */
+  async disconnect(
+    input: { organizationId: string; email: string },
+    actor: { userId: string; role: string }
+  ): Promise<MailboxDeleteResult> {
+    const client = requireClient();
+    const email = input.email.toLowerCase();
+    const onServer = await findManageableMailbox(
+      client,
+      { ...actor, organizationId: input.organizationId },
       email,
-      smtpConnectionDeleted: connections.count > 0,
-      inboxAccountDisabled: inboxes.count > 0,
-    };
+      "manage"
+    );
+    if (
+      !onServer &&
+      (
+        await missingMailboxConnections(
+          input.organizationId,
+          email,
+          mailcowMailHost()
+        )
+      ).length === 0
+    ) {
+      throw new HttpError(
+        404,
+        `${email} does not exist on the mail server`,
+        "not_found"
+      );
+    }
+    return dropFromQqueue(input.organizationId, email);
+  },
+
+  /**
+   * Bring back a mailbox that was deleted on the mail server while QQueue
+   * still has its sending account (a MISSING row).
+   *
+   * The existing SMTPConnection and InboxAccount are re-keyed with a fresh app
+   * password rather than replaced, so grants, the org default and send history
+   * all stay attached. Like provisioning, a failure after the mailbox is
+   * created deletes it again, so a retry never trips over a half-made one.
+   */
+  async recreate(
+    input: { organizationId: string; email: string },
+    actor: { userId: string; role: string }
+  ): Promise<MailboxRecreateResult> {
+    const client = requireClient();
+    const mailHost = requireMailHost();
+    const email = input.email.toLowerCase();
+
+    if (
+      await findManageableMailbox(
+        client,
+        { ...actor, organizationId: input.organizationId },
+        email,
+        "provision"
+      )
+    ) {
+      throw new HttpError(
+        409,
+        `${email} already exists on the mail server`,
+        "conflict"
+      );
+    }
+    const connections = await missingMailboxConnections(
+      input.organizationId,
+      email,
+      mailHost
+    );
+    if (connections.length === 0) {
+      throw new HttpError(
+        404,
+        `QQueue has no sending account for ${email} on this mail server`,
+        "not_found"
+      );
+    }
+
+    const [localPart] = email.split("@");
+    const mailboxPassword = generatePassword();
+    await client.createMailbox({
+      localPart,
+      domain: domainOf(email),
+      name: connections[0].fromName || connections[0].name || email,
+      password: mailboxPassword,
+    });
+
+    const appPassword = generatePassword();
+    const usernameEncrypted = encryptSecret(email);
+    const passwordEncrypted = encryptSecret(appPassword);
+    try {
+      await client.createAppPassword({
+        email,
+        name: "QQueue",
+        password: appPassword,
+      });
+      const ids = connections.map((connection) => connection.id);
+      await prisma.$transaction([
+        prisma.sMTPConnection.updateMany({
+          where: { id: { in: ids } },
+          data: { usernameEncrypted, passwordEncrypted },
+        }),
+        prisma.inboxAccount.updateMany({
+          where: { organizationId: input.organizationId, email },
+          data: {
+            usernameEncrypted,
+            passwordEncrypted,
+            status: "ACTIVE",
+            lastSyncError: null,
+          },
+        }),
+      ]);
+    } catch (error) {
+      await client.deleteMailbox(email).catch((cleanupError) => {
+        console.error(
+          `[mailcow] recreating ${email} failed and cleanup also failed — delete the mailbox in Mailcow by hand`,
+          cleanupError
+        );
+      });
+      throw error;
+    }
+
+    const { host, port, secure } = connections[0];
+    const verified = await probeProvisionedConnection({
+      host,
+      port,
+      secure,
+      usernameEncrypted,
+      passwordEncrypted,
+    });
+    return { email, mailboxPassword, verified };
   },
 };

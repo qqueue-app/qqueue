@@ -52,8 +52,16 @@ vi.mock("../smtp-connections/service.js", async () => {
 
 const { mailcowService } = await import("./service.js");
 
-const ownerActor = { organizationId: "org_1", userId: "owner_1", role: "OWNER" };
-const adminActor = { organizationId: "org_1", userId: "admin_1", role: "ADMIN" };
+const ownerActor = {
+  organizationId: "org_1",
+  userId: "owner_1",
+  role: "OWNER",
+};
+const adminActor = {
+  organizationId: "org_1",
+  userId: "admin_1",
+  role: "ADMIN",
+};
 
 const ACME = {
   domain_name: "acme.test",
@@ -73,7 +81,9 @@ const assignedToUs = [
 const assignedToOther: never[] = [] as never;
 
 beforeEach(() => {
-  prismaMock.organizationMember.findUnique.mockResolvedValue({ role: "OWNER" } as never);
+  prismaMock.organizationMember.findUnique.mockResolvedValue({
+    role: "OWNER",
+  } as never);
   for (const fn of Object.values(h.client)) {
     fn.mockReset().mockResolvedValue(undefined);
   }

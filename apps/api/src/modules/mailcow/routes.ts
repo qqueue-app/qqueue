@@ -49,6 +49,18 @@ mailcowRouter.post(
   requireOrgRole("OWNER", "ADMIN"),
   mailcowController.resetMailboxPassword
 );
+mailcowRouter.post(
+  "/mailboxes/:email/recreate",
+  requireOrgMembership,
+  requireOrgRole("OWNER", "ADMIN"),
+  mailcowController.recreateMailbox
+);
+mailcowRouter.post(
+  "/mailboxes/:email/disconnect",
+  requireOrgMembership,
+  requireOrgRole("OWNER", "ADMIN"),
+  mailcowController.disconnectMailbox
+);
 mailcowRouter.patch(
   "/mailboxes/:email",
   requireOrgMembership,

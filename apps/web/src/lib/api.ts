@@ -1011,7 +1011,7 @@ export interface MailboxProvisionResult {
 }
 
 /** How a mailbox row relates to the mail server and to QQueue. */
-export type MailboxOrigin = "MANAGED" | "SERVER_ONLY" | "EXTERNAL";
+export type MailboxOrigin = "MANAGED" | "SERVER_ONLY" | "EXTERNAL" | "MISSING";
 
 /** One row of the Mailboxes list: mail-server inventory merged with QQueue's. */
 export interface MailboxSummary {
@@ -1042,6 +1042,13 @@ export interface MailboxAdoptResult {
   smtpConnection: SMTPConnection;
   inboxAccountId: string;
   email: string;
+  verified: boolean;
+}
+
+export interface MailboxRecreateResult {
+  email: string;
+  /** Shown exactly once, like provisioning's. */
+  mailboxPassword: string;
   verified: boolean;
 }
 
@@ -1724,6 +1731,21 @@ export const api = {
     return request<{ email: string; active: boolean }>(
       `/api/v1/mailcow/mailboxes/${encodeURIComponent(email)}`,
       { method: "PATCH", body: JSON.stringify({ organizationId, active }) }
+    );
+  },
+
+  recreateMailbox(email: string, organizationId: string) {
+    return request<MailboxRecreateResult>(
+      `/api/v1/mailcow/mailboxes/${encodeURIComponent(email)}/recreate`,
+      { method: "POST", body: JSON.stringify({ organizationId }) }
+    );
+  },
+
+  /** Drop QQueue's sending account and sync; the mailbox stays on the server. */
+  disconnectMailbox(email: string, organizationId: string) {
+    return request<MailboxDeleteResult>(
+      `/api/v1/mailcow/mailboxes/${encodeURIComponent(email)}/disconnect`,
+      { method: "POST", body: JSON.stringify({ organizationId }) }
     );
   },
 

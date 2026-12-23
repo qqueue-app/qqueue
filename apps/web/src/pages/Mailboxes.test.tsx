@@ -41,6 +41,8 @@ vi.mock("../lib/api.js", () => ({
     resetMailboxPassword: vi.fn(),
     setMailboxActive: vi.fn(),
     deleteMailbox: vi.fn(),
+    disconnectMailbox: vi.fn(),
+    recreateMailbox: vi.fn(),
     verifySMTPConnection: vi.fn(),
     updateSMTPConnection: vi.fn(),
     listMailDomainGrants: vi.fn(),
@@ -196,6 +198,11 @@ beforeEach(() => {
     active: false,
   });
   mockedApi.deleteMailbox.mockResolvedValue({
+    email: "support@acme.test",
+    smtpConnectionDeleted: true,
+    inboxAccountDisabled: true,
+  });
+  mockedApi.disconnectMailbox.mockResolvedValue({
     email: "support@acme.test",
     smtpConnectionDeleted: true,
     inboxAccountDisabled: true,
@@ -714,13 +721,13 @@ describe("Mailboxes", () => {
     await screen.findByText("+1");
     await openRowMenu(user, "support@acme.test");
     await user.click(
-      await screen.findByRole("menuitem", { name: /Delete mailbox/i })
+      await screen.findByRole("menuitem", { name: /Delete from mail server/i })
     );
     expect(mockedApi.deleteMailbox).not.toHaveBeenCalled();
 
     const confirm = await screen.findByRole("alertdialog");
     await user.click(
-      within(confirm).getByRole("button", { name: "Delete mailbox" })
+      within(confirm).getByRole("button", { name: "Delete from mail server" })
     );
 
     await waitFor(() =>
@@ -732,6 +739,52 @@ describe("Mailboxes", () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith(
         expect.stringContaining("already synced into QQueue is kept")
+      )
+    );
+  });
+
+  // Delete reaches into Mailcow; people who only want QQueue to let go need
+  // to be told that, and pointed at the option that keeps the mailbox.
+  it("warns that delete removes the mailbox from the mail server itself", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<Mailboxes />);
+
+    await screen.findByText("+1");
+    await openRowMenu(user, "support@acme.test");
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Delete from mail server/i })
+    );
+
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm).toHaveTextContent(/not just from QQueue/i);
+    expect(confirm).toHaveTextContent(/Remove from QQueue/);
+  });
+
+  it("removes a mailbox from QQueue without deleting it from the server", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<Mailboxes />);
+
+    await screen.findByText("+1");
+    await openRowMenu(user, "support@acme.test");
+    await user.click(
+      await screen.findByRole("menuitem", { name: /Remove from QQueue/i })
+    );
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm).toHaveTextContent(/stays on your mail server/i);
+    await user.click(
+      within(confirm).getByRole("button", { name: "Remove from QQueue" })
+    );
+
+    await waitFor(() =>
+      expect(mockedApi.disconnectMailbox).toHaveBeenCalledWith(
+        "support@acme.test",
+        "org_1"
+      )
+    );
+    expect(mockedApi.deleteMailbox).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(
+        expect.stringContaining("still on your mail server")
       )
     );
   });
@@ -795,8 +848,103 @@ describe("Mailboxes", () => {
       screen.queryByRole("menuitem", { name: /Reset password/i })
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("menuitem", { name: /Delete mailbox/i })
+      screen.queryByRole("menuitem", { name: /Delete from mail server/i })
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitem", { name: /Remove from QQueue/i })
+    ).not.toBeInTheDocument();
+  });
+
+  describe("a mailbox deleted from the mail server", () => {
+    const missingMailbox = {
+      ...mailbox,
+      origin: "MISSING",
+      active: null,
+      quotaBytes: null,
+      usedBytes: null,
+    };
+
+    beforeEach(() => {
+      mockedApi.listMailboxes.mockResolvedValue([missingMailbox]);
+      mockedApi.recreateMailbox.mockResolvedValue({
+        email: "support@acme.test",
+        mailboxPassword: "recreated-password-789",
+        verified: true,
+      });
+    });
+
+    it("is greyed out, labelled, and offers only recreate or remove", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<Mailboxes />);
+
+      expect(await screen.findByText("Deleted on server")).toBeInTheDocument();
+      expect(
+        screen.getByText("support@acme.test").closest("tr")?.className
+      ).toContain("opacity-50");
+      await screen.findByText("+1");
+      await openRowMenu(user, "support@acme.test");
+
+      expect(
+        await screen.findByRole("menuitem", { name: /Remove from QQueue/i })
+      ).toBeInTheDocument();
+      for (const name of [
+        /Delete mailbox/i,
+        /Reset password/i,
+        /Test connection/i,
+      ]) {
+        expect(
+          screen.queryByRole("menuitem", { name })
+        ).not.toBeInTheDocument();
+      }
+    });
+
+    it("recreates it after confirming and shows the new password once", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<Mailboxes />);
+
+      await screen.findByText("+1");
+      await user.click(
+        screen.getByRole("button", { name: "Recreate mailbox" })
+      );
+      expect(mockedApi.recreateMailbox).not.toHaveBeenCalled();
+      const confirm = await screen.findByRole("alertdialog");
+      await user.click(
+        within(confirm).getByRole("button", { name: "Recreate mailbox" })
+      );
+
+      await waitFor(() =>
+        expect(mockedApi.recreateMailbox).toHaveBeenCalledWith(
+          "support@acme.test",
+          "org_1"
+        )
+      );
+      expect(
+        await screen.findByText("recreated-password-789")
+      ).toBeInTheDocument();
+    });
+
+    it("removes it from QQueue after confirming", async () => {
+      const user = userEvent.setup();
+      renderWithProviders(<Mailboxes />);
+
+      await screen.findByText("+1");
+      await openRowMenu(user, "support@acme.test");
+      await user.click(
+        await screen.findByRole("menuitem", { name: /Remove from QQueue/i })
+      );
+      const confirm = await screen.findByRole("alertdialog");
+      expect(confirm).toHaveTextContent(/already gone from your mail server/i);
+      await user.click(
+        within(confirm).getByRole("button", { name: "Remove from QQueue" })
+      );
+
+      await waitFor(() =>
+        expect(mockedApi.disconnectMailbox).toHaveBeenCalledWith(
+          "support@acme.test",
+          "org_1"
+        )
+      );
+    });
   });
 
   it("tells an admin with no granted domains to ask the owner", async () => {

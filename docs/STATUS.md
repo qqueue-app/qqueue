@@ -578,6 +578,19 @@ operational and abuse-control gaps from the original audit have been closed.
 - [x] Post-provision SMTP verification retries briefly (Mailcow needs a moment
       to activate a fresh app password); rollback is reserved for "we couldn't
       record what we created", never "the handshake didn't work yet".
+- [x] A sending account pointed at the Mailcow host, on a domain the caller can
+      see, whose mailbox the server no longer lists shows as `MISSING` (greyed
+      out, "Deleted on server"). "Recreate mailbox" creates it again and re-keys
+      the _existing_ `SMTPConnection`/`InboxAccount` with a fresh app password,
+      so grants, the default and send history stay attached; "Remove from
+      QQueue" disables QQueue's side only. An unreachable server never produces
+      `MISSING` — rows fall back to `EXTERNAL`.
+- [x] Two ways to let go of a connected mailbox: "Remove from QQueue"
+      (`POST …/disconnect`) drops the sending account and disables sync but
+      leaves the Mailcow mailbox and its mail; "Delete from mail server" also
+      deletes it in Mailcow, and its confirmation says so. Connecting an address
+      whose inbox was left DISABLED reactivates that inbox (synced mail returns)
+      instead of 409ing.
 - [x] `MailDomainGrant` scopes which domains an admin may provision on —
       default deny, validated against Mailcow's active domains, stored lowercase.
       Grant management is **instance-admin-only**.
