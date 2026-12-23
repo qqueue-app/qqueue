@@ -49,6 +49,12 @@ export function describeSmtpVerifyError(
     return `The connection was closed before the mail server responded — a firewall or security software on this machine or network may be blocking SMTP on port ${ctx.port}. Try port 465 with "Secure TLS" turned on.${detail}`;
   }
 
+  // A 4xx reply to AUTH is the server's own transient fault (e.g. Postfix
+  // losing its Dovecot SASL socket) — the credentials were never judged.
+  if (code === "EAUTH" && /Invalid login: 4\d\d\b/.test(message)) {
+    return `The mail server couldn't check the password right now — this is a temporary problem on the server, not wrong credentials. Wait a minute and try again; if it keeps happening, check the mail server's authentication service.${detail}`;
+  }
+
   if (code === "EAUTH") {
     return `The mail server rejected the username or password. Re-enter the credentials for this mailbox — some providers require an app-specific password.${detail}`;
   }

@@ -101,6 +101,18 @@ describe("describeSmtpVerifyError", () => {
     }
   });
 
+  it("does not blame credentials for a temporary 4xx auth failure", () => {
+    const result = describeSmtpVerifyError(
+      nodemailerError(
+        "Invalid login: 454 4.7.0 Temporary authentication failure: Connection lost to authentication server",
+        "EAUTH"
+      ),
+      { host, port: 587, secure: false }
+    );
+    expect(result).toContain("temporary problem on the server");
+    expect(result).not.toContain("rejected the username or password");
+  });
+
   it("maps untrusted certificates from both TLS paths", () => {
     for (const [message, code] of [
       ["self-signed certificate", "ESOCKET"],
